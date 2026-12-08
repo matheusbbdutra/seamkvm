@@ -83,7 +83,7 @@ pub fn start_mdns(
             match event {
                 ServiceEvent::ServiceResolved(info) => {
                     let id = info.get_property_val_str("id").unwrap_or("").to_string();
-                    if id == device_id {
+                    if id == device_id || id.is_empty() {
                         continue;
                     }
                     let name = info
@@ -106,6 +106,11 @@ pub fn start_mdns(
                         .map(|a| a.to_string());
 
                     if let Some(address) = ip {
+                        if state.local_ip.as_deref() == Some(address.as_str())
+                            && info.get_port() == port
+                        {
+                            continue;
+                        }
                         let peer = DiscoveredPeer {
                             device_id: if id.is_empty() {
                                 info.get_fullname().to_string()

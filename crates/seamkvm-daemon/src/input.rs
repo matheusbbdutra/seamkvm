@@ -140,7 +140,7 @@ pub fn open_physical_devices() -> Vec<(PathBuf, Device)> {
             .supported_keys()
             .map_or(false, |k| k.contains(Key::KEY_A) || k.contains(Key::BTN_LEFT));
         if has_rel || has_keys {
-            info!("discovered physical input device: {} ({})", name, path.display());
+            debug!("discovered physical input device: {} ({})", name, path.display());
             out.push((path, dev));
         }
     }

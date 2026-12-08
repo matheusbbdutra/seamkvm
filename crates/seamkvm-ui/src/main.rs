@@ -346,7 +346,11 @@ fn rebuild_discovered_rows(
         .map(|p| format!("{}:{}:{}", p.device_id, p.address, p.port))
         .collect::<Vec<_>>()
         .join("|")
-        + &format!("|conn={}", s.connected);
+        + &format!(
+            "|conn={}|peer={}",
+            s.connected,
+            s.peer_address.as_deref().unwrap_or("")
+        );
 
     if *last_peers_key.borrow() == key {
         return;
@@ -358,26 +362,35 @@ fn rebuild_discovered_rows(
     }
 
     for p in &s.discovered_peers {
-        let row = make_peer_row(p, s.connected);
+        let row = make_peer_row(p, s.connected, s.peer_address.as_deref());
         peers_group.add(&row);
         dynamic_rows.borrow_mut().push(row);
     }
 }
 
-fn make_peer_row(p: &DiscoveredPeer, connected: bool) -> adw::ActionRow {
+fn make_peer_row(
+    p: &DiscoveredPeer,
+    connected: bool,
+    connected_peer_addr: Option<&str>,
+) -> adw::ActionRow {
     let target = format!("{}:{}", p.address, p.port);
+    let is_this_connected = connected && connected_peer_addr == Some(target.as_str());
     let row = adw::ActionRow::builder()
         .title(&p.name)
         .subtitle(&format!("{target} · {}×{}", p.screen_width, p.screen_height))
         .build();
 
-    let btn = gtk4::Button::with_label(if connected { "Desconectar" } else { "Conectar" });
+    let btn = gtk4::Button::with_label(if is_this_connected {
+        "Desconectar"
+    } else {
+        "Conectar"
+    });
     btn.set_valign(gtk4::Align::Center);
-    if !connected {
+    if !is_this_connected {
         btn.add_css_class("suggested-action");
     }
     btn.connect_clicked(move |_| {
-        if connected {
+        if is_this_connected {
             let _ = send_ipc(&IpcRequest::Disconnect);
         } else {
             let _ = send_ipc(&IpcRequest::Connect {

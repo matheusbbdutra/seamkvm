@@ -216,7 +216,6 @@ where
     let (tx, mut rx) = mpsc::channel::<WireMessage>(256);
 
     *state.outbound_tx.lock().unwrap() = Some(tx.clone());
-    *state.connected.lock().unwrap() = true;
 
     let (dev_id, dev_name, sw, sh) = {
         let cfg = state.config.lock().unwrap();
@@ -273,6 +272,7 @@ where
                 screen_height,
                 ..
             } => {
+                *state.connected.lock().unwrap() = true;
                 *state.peer_name.lock().unwrap() = Some(device_name);
                 *state.peer_screen.lock().unwrap() = Some((screen_width, screen_height));
             }

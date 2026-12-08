@@ -141,6 +141,7 @@ async fn run_capture_loop(state: Arc<SharedState>) {
                     continue;
                 }
                 guard.insert(path.clone());
+                info!("attached input device: {}", path.display());
             }
 
             let state = state.clone();

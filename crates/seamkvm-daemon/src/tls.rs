@@ -42,6 +42,7 @@ impl TrustStore {
 
     pub fn register_pending(&self, fp: String, address: String) {
         let pin = pin_from_fingerprint(&fp);
+        tracing::warn!("pending pairing registered for {} — PIN: {}", address, pin);
         let mut guard = self.pending.lock().unwrap();
         guard.insert(
             fp.clone(),
