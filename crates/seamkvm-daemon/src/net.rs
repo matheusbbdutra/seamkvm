@@ -99,13 +99,13 @@ fn now_ms() -> u64 {
 }
 
 pub async fn run_server(
+    listener: TcpListener,
     state: Arc<SharedState>,
     acceptor: TlsAcceptor,
     port: u16,
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<()> {
-    let listener = TcpListener::bind(("0.0.0.0", port)).await?;
     let tls_on = state.config.lock().unwrap().tls_enabled;
     info!(
         "seamkvmd listening on 0.0.0.0:{port} ({})",

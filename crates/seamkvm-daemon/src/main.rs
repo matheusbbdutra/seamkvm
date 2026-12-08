@@ -40,6 +40,8 @@ async fn main() -> Result<()> {
     let _ = cfg.save();
 
     let port = cfg.port;
+    let ipc_listener = ipc_server::bind_ipc_listener()?;
+    let tcp_listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
     let dev_id = cfg.device_id.clone();
     let dev_name = cfg.device_name.clone();
     let discovery_on = cfg.discovery_enabled;
@@ -102,7 +104,7 @@ async fn main() -> Result<()> {
     let srv_certs = certs.clone();
     let srv_key = key.clone_key();
     tokio::spawn(async move {
-        if let Err(e) = net::run_server(srv_state, acceptor, port, srv_certs, srv_key).await {
+        if let Err(e) = net::run_server(tcp_listener, srv_state, acceptor, port, srv_certs, srv_key).await {
             tracing::error!("TLS server error: {e}");
         }
     });
@@ -112,7 +114,7 @@ async fn main() -> Result<()> {
     let ipc_certs = certs.clone();
     let ipc_key = key.clone_key();
     tokio::spawn(async move {
-        if let Err(e) = ipc_server::run_ipc_server(ipc_state, ipc_certs, ipc_key).await {
+        if let Err(e) = ipc_server::run_ipc_server(ipc_listener, ipc_state, ipc_certs, ipc_key).await {
             tracing::error!("IPC server error: {e}");
         }
     });

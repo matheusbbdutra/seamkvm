@@ -8,21 +8,29 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tracing::{info, warn};
 
-pub async fn run_ipc_server(
-    state: Arc<SharedState>,
-    certs: Vec<CertificateDer<'static>>,
-    key: PrivateKeyDer<'static>,
-) -> Result<()> {
+pub fn bind_ipc_listener() -> Result<UnixListener> {
     let sock = socket_path();
     if let Some(parent) = sock.parent() {
         std::fs::create_dir_all(parent)?;
     }
     if sock.exists() {
+        if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+            anyhow::bail!("another seamkvmd instance is already running at {}", sock.display());
+        }
         let _ = std::fs::remove_file(&sock);
     }
 
     let listener = UnixListener::bind(&sock)?;
     info!("IPC listening on {}", sock.display());
+    Ok(listener)
+}
+
+pub async fn run_ipc_server(
+    listener: UnixListener,
+    state: Arc<SharedState>,
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<()> {
 
     loop {
         let (stream, _) = listener.accept().await?;

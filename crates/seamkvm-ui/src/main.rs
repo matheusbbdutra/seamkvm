@@ -60,6 +60,14 @@ fn main() -> glib::ExitCode {
 }
 
 fn spawn_daemon_sibling() {
+    if Command::new("systemctl")
+        .args(["--user", "start", "seamkvmd.service"])
+        .status()
+        .map_or(false, |s| s.success())
+    {
+        return;
+    }
+
     let exe = std::env::current_exe().ok();
     let daemon = exe
         .as_ref()
