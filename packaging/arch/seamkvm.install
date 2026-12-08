@@ -1,0 +1,13 @@
+post_install() {
+  echo "==> seamkvm instalado!"
+  echo "    1. Adicione seu usuário ao grupo input:"
+  echo "       sudo usermod -aG input \$USER"
+  echo "    2. Recarregue udev/uinput (ou reinicie):"
+  echo "       sudo modprobe uinput && sudo udevadm control --reload-rules && sudo udevadm trigger"
+  echo "    3. Ative o daemon na sessão do usuário:"
+  echo "       systemctl --user enable --now seamkvmd.service"
+}
+
+post_upgrade() {
+  post_install
+}

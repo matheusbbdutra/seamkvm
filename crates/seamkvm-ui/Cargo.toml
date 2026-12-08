@@ -1,0 +1,18 @@
+[package]
+name = "seamkvm-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "seamkvm-ui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+dirs = { workspace = true }
+gtk4 = { workspace = true }
+ksni = { workspace = true }
+libadwaita = { workspace = true }
+seamkvm-core = { path = "../seamkvm-core" }
+serde_json = { workspace = true }

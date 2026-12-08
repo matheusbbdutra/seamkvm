@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/seamkvm-core",
+    "crates/seamkvm-daemon",
+    "crates/seamkvm-cli",
+    "crates/seamkvm-ui",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+bincode = "1"
+clap = { version = "4", features = ["derive"] }
+dirs = "5"
+evdev = { version = "0.12", features = ["tokio"] }
+gtk4 = { version = "0.11", features = ["v4_14"] }
+hex = "0.4"
+if-addrs = "0.13"
+ksni = { version = "0.3", features = ["blocking"] }
+libadwaita = { version = "0.9", features = ["v1_5"] }
+mdns-sd = "0.11"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = "0.26"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }

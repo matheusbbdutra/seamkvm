@@ -1,0 +1,16 @@
+[package]
+name = "seamkvm-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "seamkvm"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+seamkvm-core = { path = "../seamkvm-core" }
+serde_json = { workspace = true }
+tokio = { workspace = true }

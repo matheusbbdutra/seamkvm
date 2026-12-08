@@ -1,0 +1,24 @@
+pkgname=seamkvm
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="Minimalist Rust software KVM for Linux (evdev/uinput, TLS 1.3, mDNS, GTK4)"
+arch=('x86_64')
+url="https://github.com/matheusdutra/seamkvm"
+license=('MIT')
+depends=('gtk4' 'libadwaita' 'wl-clipboard')
+optdepends=('xclip: clipboard fallback on X11')
+install=seamkvm.install
+
+package() {
+  install -Dm755 "$startdir/seamkvmd" "$pkgdir/usr/bin/seamkvmd"
+  install -Dm755 "$startdir/seamkvm" "$pkgdir/usr/bin/seamkvm"
+  install -Dm755 "$startdir/seamkvm-ui" "$pkgdir/usr/bin/seamkvm-ui"
+
+  install -Dm644 "$startdir/seamkvm.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/seamkvm.svg"
+  install -Dm644 "$startdir/dev.seamkvm.ui.desktop" "$pkgdir/usr/share/applications/dev.seamkvm.ui.desktop"
+
+  install -Dm644 "$startdir/99-seamkvm.rules" "$pkgdir/usr/lib/udev/rules.d/99-seamkvm.rules"
+  install -Dm644 "$startdir/seamkvm-uinput.conf" "$pkgdir/usr/lib/modules-load.d/seamkvm-uinput.conf"
+  install -Dm644 "$startdir/seamkvmd.service" "$pkgdir/usr/lib/systemd/user/seamkvmd.service"
+  install -Dm644 "$startdir/LICENSE-MIT" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

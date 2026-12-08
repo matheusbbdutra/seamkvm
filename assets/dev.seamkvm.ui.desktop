@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=seamkvm
+Comment=Software KVM minimalista para Linux
+Exec=seamkvm-ui
+Icon=seamkvm
+Terminal=false
+Categories=Utility;Network;
+StartupWMClass=dev.seamkvm.ui
