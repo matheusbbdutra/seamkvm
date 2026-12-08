@@ -21,9 +21,14 @@ pub enum WireMessage {
         device_name: String,
         screen_width: u32,
         screen_height: u32,
+        has_cursor_sync: bool,
     },
     Enter {
         from_edge: Edge,
+        ratio: f32,
+    },
+    Return {
+        edge: Edge,
         ratio: f32,
     },
     Leave,

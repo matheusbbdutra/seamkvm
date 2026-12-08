@@ -1,6 +1,8 @@
 use crate::config::{Edge, EdgeConfig};
 use std::time::{Duration, Instant};
 
+const EDGE_TOLERANCE_PX: f64 = 2.0;
+
 #[derive(Debug)]
 pub struct EdgeDetector {
     x: f64,
@@ -56,6 +58,10 @@ impl EdgeDetector {
     pub fn sync_position(&mut self, x: f64, y: f64) {
         self.x = x.clamp(0.0, self.width - 1.0);
         self.y = y.clamp(0.0, self.height - 1.0);
+    }
+
+    pub fn position(&self) -> (f64, f64) {
+        (self.x, self.y)
     }
 
     pub fn current_ratio(&self, edge: Edge) -> f32 {
@@ -130,10 +136,29 @@ impl EdgeDetector {
         }
 
         let candidate = self.detect_candidate(dx, dy);
+        self.apply_cooldown_and_delay(candidate, true)
+    }
 
+    pub fn update_with_actual(&mut self, real_x: f64, real_y: f64, dx: i32, dy: i32) -> Option<Edge> {
+        self.x = real_x.clamp(0.0, self.width - 1.0);
+        self.y = real_y.clamp(0.0, self.height - 1.0);
+
+        if self.locked {
+            return None;
+        }
+
+        let candidate = self.detect_candidate_actual(dx, dy);
+        self.apply_cooldown_and_delay(candidate, false)
+    }
+
+    fn apply_cooldown_and_delay(
+        &mut self,
+        candidate: Option<Edge>,
+        clamp_on_cooldown: bool,
+    ) -> Option<Edge> {
         if let Some((start, dur)) = self.entry_cooldown {
             if start.elapsed() < dur {
-                if candidate.is_some() {
+                if clamp_on_cooldown && candidate.is_some() {
                     self.x = self.x.clamp(1.0, (self.width - 2.0).max(1.0));
                     self.y = self.y.clamp(1.0, (self.height - 2.0).max(1.0));
                 }
@@ -168,6 +193,54 @@ impl EdgeDetector {
                 None
             }
         }
+    }
+
+    fn detect_candidate_actual(&self, dx: i32, dy: i32) -> Option<Edge> {
+        let dz = self.cfg.corner_deadzone_px as f64;
+        let vel = self.cfg.velocity_threshold as i32;
+        let allowed = |e: Edge| self.allowed_edge.map_or(true, |a| a == e);
+
+        if self.x >= (self.width - 1.0 - EDGE_TOLERANCE_PX).max(0.0)
+            && allowed(Edge::Right)
+            && dx > 0
+            && dx >= vel
+            && self.y >= dz
+            && self.y <= (self.height - dz)
+        {
+            return Some(Edge::Right);
+        }
+
+        if self.x <= EDGE_TOLERANCE_PX
+            && allowed(Edge::Left)
+            && dx < 0
+            && (-dx) >= vel
+            && self.y >= dz
+            && self.y <= (self.height - dz)
+        {
+            return Some(Edge::Left);
+        }
+
+        if self.y >= (self.height - 1.0 - EDGE_TOLERANCE_PX).max(0.0)
+            && allowed(Edge::Bottom)
+            && dy > 0
+            && dy >= vel
+            && self.x >= dz
+            && self.x <= (self.width - dz)
+        {
+            return Some(Edge::Bottom);
+        }
+
+        if self.y <= EDGE_TOLERANCE_PX
+            && allowed(Edge::Top)
+            && dy < 0
+            && (-dy) >= vel
+            && self.x >= dz
+            && self.x <= (self.width - dz)
+        {
+            return Some(Edge::Top);
+        }
+
+        None
     }
 
     fn detect_candidate(&mut self, dx: i32, dy: i32) -> Option<Edge> {
@@ -276,5 +349,57 @@ mod tests {
         let mut det = EdgeDetector::new(1920, 1080, cfg);
         det.place_at_entry(Edge::Left, Some(0.5));
         assert_eq!(det.update(-50, 0), Some(Edge::Left));
+    }
+
+    #[test]
+    fn actual_position_away_from_edge_blocks_crossing() {
+        let cfg = EdgeConfig {
+            switch_delay_ms: 0,
+            entry_cooldown_ms: 0,
+            entry_margin_px: 15,
+            corner_deadzone_px: 40,
+            velocity_threshold: 0,
+        };
+        let mut det = EdgeDetector::new(1920, 1080, cfg);
+        det.set_allowed_edge(Some(Edge::Left));
+        assert_eq!(det.update_with_actual(150.0, 500.0, -500, 0), None);
+        assert_eq!(det.position(), (150.0, 500.0));
+    }
+
+    #[test]
+    fn actual_position_at_edge_triggers_only_in_outward_direction() {
+        let cfg = EdgeConfig {
+            switch_delay_ms: 0,
+            entry_cooldown_ms: 0,
+            entry_margin_px: 15,
+            corner_deadzone_px: 40,
+            velocity_threshold: 0,
+        };
+        let mut det = EdgeDetector::new(1920, 1080, cfg);
+        det.set_allowed_edge(Some(Edge::Left));
+        assert_eq!(det.update_with_actual(1.0, 500.0, 1, 0), None);
+        assert_eq!(det.update_with_actual(1.0, 500.0, -1, 0), Some(Edge::Left));
+    }
+
+    #[test]
+    fn actual_position_respects_deadzone_and_cooldown() {
+        let cfg = EdgeConfig {
+            switch_delay_ms: 0,
+            entry_cooldown_ms: 50,
+            entry_margin_px: 15,
+            corner_deadzone_px: 40,
+            velocity_threshold: 0,
+        };
+        let mut det = EdgeDetector::new(1920, 1080, cfg);
+        det.set_allowed_edge(Some(Edge::Left));
+        assert_eq!(det.update_with_actual(0.0, 10.0, -10, 0), None);
+
+        det.place_at_entry(Edge::Left, Some(0.5));
+        assert_eq!(det.update_with_actual(0.0, 540.0, -10, 0), None);
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            det.update_with_actual(0.0, 540.0, -10, 0),
+            Some(Edge::Left)
+        );
     }
 }

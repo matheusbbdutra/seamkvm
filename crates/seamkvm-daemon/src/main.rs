@@ -1,5 +1,6 @@
 mod clipboard;
 mod discovery;
+mod display;
 mod input;
 mod ipc_server;
 mod net;
@@ -7,8 +8,8 @@ mod tls;
 
 use crate::clipboard::ClipboardTracker;
 use crate::discovery::{detect_local_ipv4, start_mdns};
-
-use crate::input::{detect_screen_resolution, open_physical_devices, HotkeyAction, ModifierTracker};
+use crate::display::{DisplayBackend, ScreenBounds};
+use crate::input::{open_physical_devices, HotkeyAction, ModifierTracker};
 use crate::net::SharedState;
 use crate::tls::{
     build_server_config, fingerprint_sha256, load_or_generate_identity, pin_from_fingerprint,
@@ -22,7 +23,7 @@ use seamkvm_core::protocol::{NetInputEvent, WireMessage};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -34,7 +35,11 @@ async fn main() -> Result<()> {
         .init();
 
     let mut cfg = Config::load_or_create()?;
-    let (w, h) = detect_screen_resolution(cfg.screen.width, cfg.screen.height);
+    let mut display = DisplayBackend::detect();
+    let bounds = display
+        .screen_bounds()
+        .unwrap_or_else(|| ScreenBounds::from_size(cfg.screen.width, cfg.screen.height));
+    let (w, h) = (bounds.width, bounds.height);
     cfg.screen.width = w;
     cfg.screen.height = h;
     let _ = cfg.save();
@@ -71,8 +76,11 @@ async fn main() -> Result<()> {
         forwarding: std::sync::Mutex::new(false),
         peer_name: std::sync::Mutex::new(None),
         peer_screen: std::sync::Mutex::new(None),
+        peer_has_cursor_sync: std::sync::Mutex::new(false),
         rtt_ms: std::sync::Mutex::new(None),
         outbound_tx: std::sync::Mutex::new(None),
+        display: std::sync::Mutex::new(display),
+        screen_bounds: std::sync::Mutex::new(bounds),
         edge_detector: std::sync::Mutex::new(detector),
         remote_edge: std::sync::Mutex::new(remote_detector),
         discovered_peers: std::sync::Mutex::new(Vec::new()),
@@ -151,6 +159,8 @@ async fn run_capture_loop(state: Arc<SharedState>) {
             tokio::spawn(async move {
                 let mut grabbed = false;
                 let mut mods = ModifierTracker::default();
+                let mut last_cursor_sync = Instant::now();
+                let mut last_bounds_refresh = Instant::now();
                 let mut stream = match dev.into_event_stream() {
                     Ok(s) => s,
                     Err(e) => {
@@ -242,7 +252,55 @@ async fn run_capture_loop(state: Arc<SharedState>) {
                                         _ => (0, 0),
                                     };
                                     if (dx != 0 || dy != 0) && connected {
-                                        let crossed = {
+                                        if last_bounds_refresh.elapsed() >= Duration::from_secs(5) {
+                                            state.refresh_screen_bounds();
+                                            last_bounds_refresh = Instant::now();
+                                        }
+                                        let has_sync =
+                                            state.display.lock().unwrap().has_cursor_sync();
+                                        let crossed = if has_sync {
+                                            if last_cursor_sync.elapsed()
+                                                >= Duration::from_millis(80)
+                                            {
+                                                let bounds = *state.screen_bounds.lock().unwrap();
+                                                if let Some((rx, ry)) = state
+                                                    .display
+                                                    .lock()
+                                                    .unwrap()
+                                                    .normalized_cursor(bounds)
+                                                {
+                                                    state
+                                                        .edge_detector
+                                                        .lock()
+                                                        .unwrap()
+                                                        .sync_position(rx, ry);
+                                                }
+                                                last_cursor_sync = Instant::now();
+                                            }
+                                            let candidate = state
+                                                .edge_detector
+                                                .lock()
+                                                .unwrap()
+                                                .update(dx, dy);
+                                            if candidate.is_some() {
+                                                let bounds = state.refresh_screen_bounds();
+                                                if let Some((rx, ry)) = state
+                                                    .display
+                                                    .lock()
+                                                    .unwrap()
+                                                    .normalized_cursor(bounds)
+                                                {
+                                                    let mut det =
+                                                        state.edge_detector.lock().unwrap();
+                                                    det.update_with_actual(rx, ry, dx, dy)
+                                                        .map(|e| (e, det.current_ratio(e)))
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
                                             let mut det = state.edge_detector.lock().unwrap();
                                             det.update(dx, dy).map(|e| (e, det.current_ratio(e)))
                                         };
@@ -272,26 +330,46 @@ async fn run_capture_loop(state: Arc<SharedState>) {
                                 InputEventKind::RelAxis(axis) => match axis {
                                     RelativeAxisType::REL_X => {
                                         let dx = ev.value();
-                                        let ret = {
-                                            let mut rem = state.remote_edge.lock().unwrap();
-                                            rem.update(dx, 0).map(|e| (e, rem.current_ratio(e)))
-                                        };
-                                        if let Some((ret_edge, ratio)) = ret {
-                                            state.leave_remote(ret_edge.opposite(), ratio);
+                                        let peer_sync =
+                                            *state.peer_has_cursor_sync.lock().unwrap();
+                                        if peer_sync {
+                                            state.send_msg(WireMessage::Input(
+                                                NetInputEvent::RelMove { dx, dy: 0 },
+                                            ));
                                         } else {
-                                            state.send_msg(WireMessage::Input(NetInputEvent::RelMove { dx, dy: 0 }));
+                                            let ret = {
+                                                let mut rem = state.remote_edge.lock().unwrap();
+                                                rem.update(dx, 0).map(|e| (e, rem.current_ratio(e)))
+                                            };
+                                            if let Some((ret_edge, ratio)) = ret {
+                                                state.leave_remote(ret_edge.opposite(), ratio);
+                                            } else {
+                                                state.send_msg(WireMessage::Input(
+                                                    NetInputEvent::RelMove { dx, dy: 0 },
+                                                ));
+                                            }
                                         }
                                     }
                                     RelativeAxisType::REL_Y => {
                                         let dy = ev.value();
-                                        let ret = {
-                                            let mut rem = state.remote_edge.lock().unwrap();
-                                            rem.update(0, dy).map(|e| (e, rem.current_ratio(e)))
-                                        };
-                                        if let Some((ret_edge, ratio)) = ret {
-                                            state.leave_remote(ret_edge.opposite(), ratio);
+                                        let peer_sync =
+                                            *state.peer_has_cursor_sync.lock().unwrap();
+                                        if peer_sync {
+                                            state.send_msg(WireMessage::Input(
+                                                NetInputEvent::RelMove { dx: 0, dy },
+                                            ));
                                         } else {
-                                            state.send_msg(WireMessage::Input(NetInputEvent::RelMove { dx: 0, dy }));
+                                            let ret = {
+                                                let mut rem = state.remote_edge.lock().unwrap();
+                                                rem.update(0, dy).map(|e| (e, rem.current_ratio(e)))
+                                            };
+                                            if let Some((ret_edge, ratio)) = ret {
+                                                state.leave_remote(ret_edge.opposite(), ratio);
+                                            } else {
+                                                state.send_msg(WireMessage::Input(
+                                                    NetInputEvent::RelMove { dx: 0, dy },
+                                                ));
+                                            }
                                         }
                                     }
                                     RelativeAxisType::REL_WHEEL => {

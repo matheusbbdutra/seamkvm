@@ -6,30 +6,7 @@ use evdev::{
 use seamkvm_core::protocol::NetInputEvent;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::process::Command;
 use tracing::{debug, info, warn};
-
-pub fn detect_screen_resolution(fallback_w: u32, fallback_h: u32) -> (u32, u32) {
-    let Ok(out) = Command::new("hyprctl").args(["monitors", "-j"]).output() else {
-        return (fallback_w, fallback_h);
-    };
-    if !out.status.success() {
-        return (fallback_w, fallback_h);
-    }
-    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
-        return (fallback_w, fallback_h);
-    };
-    if let Some(arr) = json.as_array() {
-        if let Some(first) = arr.first() {
-            let w = first.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let h = first.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            if w > 0 && h > 0 {
-                return (w, h);
-            }
-        }
-    }
-    (fallback_w, fallback_h)
-}
 
 pub struct VirtualInput {
     device: VirtualDevice,
