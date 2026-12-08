@@ -54,6 +54,25 @@ impl DisplayBackend {
         !matches!(self, Self::None)
     }
 
+    pub fn detect_if_none(&mut self) -> bool {
+        if !matches!(self, Self::None) {
+            return false;
+        }
+        if let Some(hypr) = HyprlandBackend::detect() {
+            info!("display backend detected: Hyprland IPC");
+            *self = Self::Hyprland(hypr);
+            return true;
+        }
+        if !is_wayland_session() {
+            if let Some(x11) = X11Backend::detect() {
+                info!("display backend detected: X11 (x11rb)");
+                *self = Self::X11(x11);
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn screen_bounds(&mut self) -> Option<ScreenBounds> {
         match self {
             Self::Hyprland(b) => b.screen_bounds(),

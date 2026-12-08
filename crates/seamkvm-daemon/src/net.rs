@@ -66,7 +66,11 @@ impl SharedState {
     }
 
     pub fn refresh_screen_bounds(&self) -> ScreenBounds {
-        let detected = self.display.lock().unwrap().screen_bounds();
+        let detected = {
+            let mut disp = self.display.lock().unwrap();
+            disp.detect_if_none();
+            disp.screen_bounds()
+        };
         let current = *self.screen_bounds.lock().unwrap();
         if let Some(b) = detected {
             if b != current {
@@ -239,7 +243,20 @@ pub async fn run_auto_reconnect_loop(
     }
 }
 
+const READ_TIMEOUT: Duration = Duration::from_secs(6);
+
 async fn handle_session<S>(state: Arc<SharedState>, stream: S) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    handle_session_with_timeout(state, stream, READ_TIMEOUT).await
+}
+
+async fn handle_session_with_timeout<S>(
+    state: Arc<SharedState>,
+    stream: S,
+    read_timeout: Duration,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -265,10 +282,15 @@ where
         })
         .await;
 
+    let (write_err_tx, mut write_err_rx) = tokio::sync::oneshot::channel::<()>();
     let writer_task = tokio::spawn(async move {
+        let mut err_tx = Some(write_err_tx);
         while let Some(msg) = rx.recv().await {
             if let Err(e) = write_frame(&mut writer, &msg).await {
                 warn!("write_frame error: {e}");
+                if let Some(tx) = err_tx.take() {
+                    let _ = tx.send(());
+                }
                 break;
             }
         }
@@ -300,7 +322,23 @@ where
     };
     let mut last_cursor_poll = Instant::now();
 
-    while let Some(msg) = read_frame(&mut reader).await? {
+    let session_err: Option<anyhow::Error> = loop {
+        let msg = tokio::select! {
+            _ = &mut write_err_rx => {
+                break Some(anyhow::anyhow!("peer write failed"));
+            }
+            res = tokio::time::timeout(read_timeout, read_frame(&mut reader)) => {
+                match res {
+                    Ok(Ok(Some(msg))) => msg,
+                    Ok(Ok(None)) => break None,
+                    Ok(Err(e)) => break Some(e),
+                    Err(_) => break Some(anyhow::anyhow!(
+                        "peer heartbeat timeout ({}s)",
+                        read_timeout.as_secs()
+                    )),
+                }
+            }
+        };
         match msg {
             WireMessage::Hello {
                 device_name,
@@ -402,22 +440,142 @@ where
                 *state.rtt_ms.lock().unwrap() = Some(rtt);
             }
         }
-    }
+    };
 
     if let Some(v) = vinput.as_mut() {
         let _ = v.release_all();
     }
-    state.set_forwarding(false);
     *state.connected.lock().unwrap() = false;
+    state.set_forwarding(false);
     *state.outbound_tx.lock().unwrap() = None;
+    *state.peer_name.lock().unwrap() = None;
     *state.peer_screen.lock().unwrap() = None;
     *state.peer_has_cursor_sync.lock().unwrap() = false;
     *state.rtt_ms.lock().unwrap() = None;
     ping_task.abort();
     writer_task.abort();
 
-    // Ensure controller doesn't stay grabbed if peer drops
-    let _ = NetInputEvent::ReleaseAll;
-    let _ = Edge::Left;
-    Ok(())
+    if let Some(e) = session_err {
+        Err(e)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    fn make_test_state() -> Arc<SharedState> {
+        let cfg = Config::default();
+        let trust = TrustStore::new(vec![]);
+        let detector = EdgeDetector::new(1920, 1080, cfg.edge.clone());
+        let remote_detector = EdgeDetector::new(1920, 1080, cfg.edge.clone());
+        Arc::new(SharedState {
+            config: Mutex::new(cfg),
+            trust,
+            local_pin: "123456".into(),
+            local_ip: None,
+            connected: Mutex::new(true),
+            forwarding: Mutex::new(true),
+            peer_name: Mutex::new(Some("peer-test".into())),
+            peer_screen: Mutex::new(Some((1920, 1080))),
+            peer_has_cursor_sync: Mutex::new(true),
+            rtt_ms: Mutex::new(Some(5)),
+            outbound_tx: Mutex::new(None),
+            display: Mutex::new(DisplayBackend::None),
+            screen_bounds: Mutex::new(ScreenBounds::from_size(1920, 1080)),
+            edge_detector: Mutex::new(detector),
+            remote_edge: Mutex::new(remote_detector),
+            discovered_peers: Mutex::new(Vec::new()),
+            clipboard_tracker: Mutex::new(ClipboardTracker::default()),
+            grab_notify: Notify::new(),
+            shutdown: Notify::new(),
+        })
+    }
+
+    struct ResetOnReadStream;
+
+    impl AsyncRead for ResetOnReadStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "Connection reset by peer",
+            )))
+        }
+    }
+
+    impl AsyncWrite for ResetOnReadStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_session_cleans_up_on_connection_reset() {
+        let state = make_test_state();
+        let notified = state.grab_notify.notified();
+        tokio::pin!(notified);
+
+        let res = handle_session_with_timeout(
+            state.clone(),
+            ResetOnReadStream,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert!(res.is_err());
+        assert!(!*state.connected.lock().unwrap());
+        assert!(!*state.forwarding.lock().unwrap());
+        assert!(state.outbound_tx.lock().unwrap().is_none());
+        assert!(state.peer_name.lock().unwrap().is_none());
+        assert!(state.peer_screen.lock().unwrap().is_none());
+        assert!(!*state.peer_has_cursor_sync.lock().unwrap());
+        assert!(state.rtt_ms.lock().unwrap().is_none());
+        tokio::time::timeout(Duration::from_millis(50), notified)
+            .await
+            .expect("grab_notify must be woken on session error");
+    }
+
+    #[tokio::test]
+    async fn handle_session_cleans_up_on_heartbeat_timeout() {
+        let state = make_test_state();
+        let (local, _remote) = tokio::io::duplex(1024);
+
+        let res = handle_session_with_timeout(
+            state.clone(),
+            local,
+            Duration::from_millis(80),
+        )
+        .await;
+
+        let err = res.expect_err("expected heartbeat timeout");
+        assert!(err.to_string().contains("timeout"), "unexpected err: {err}");
+        assert!(!*state.connected.lock().unwrap());
+        assert!(!*state.forwarding.lock().unwrap());
+        assert!(state.outbound_tx.lock().unwrap().is_none());
+        assert!(state.peer_name.lock().unwrap().is_none());
+        assert!(state.peer_screen.lock().unwrap().is_none());
+        assert!(state.rtt_ms.lock().unwrap().is_none());
+    }
 }

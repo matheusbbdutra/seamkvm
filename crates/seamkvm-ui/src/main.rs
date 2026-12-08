@@ -10,7 +10,7 @@ use ipc_client::send_ipc;
 use libadwaita as adw;
 use seamkvm_core::config::{EdgeConfig, Role};
 use seamkvm_core::ipc::{DaemonStatus, DiscoveredPeer, IpcRequest, IpcResponse};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -43,6 +43,26 @@ fn main() -> glib::ExitCode {
         .application_id("dev.seamkvm.ui")
         .build();
 
+    app.add_main_option(
+        "minimized",
+        glib::Char::from(b'm'),
+        glib::OptionFlags::NONE,
+        glib::OptionArg::None,
+        "Iniciar minimizado na bandeja do sistema",
+        None,
+    );
+
+    let start_minimized = Rc::new(Cell::new(false));
+    {
+        let min_c = start_minimized.clone();
+        app.connect_handle_local_options(move |_, opts| {
+            if opts.contains("minimized") {
+                min_c.set(true);
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+    }
+
     app.connect_startup(|_| {
         let provider = gtk4::CssProvider::new();
         provider.load_from_string(APP_CSS);
@@ -55,7 +75,13 @@ fn main() -> glib::ExitCode {
         }
     });
 
-    app.connect_activate(build_ui);
+    app.connect_activate(move |app| {
+        if let Some(win) = app.windows().into_iter().next() {
+            win.present();
+            return;
+        }
+        build_ui(app, start_minimized.get());
+    });
     app.run()
 }
 
@@ -83,7 +109,7 @@ fn spawn_daemon_sibling() {
         .spawn();
 }
 
-fn build_ui(app: &adw::Application) {
+fn build_ui(app: &adw::Application, minimized: bool) {
     let status_pill = gtk4::Label::new(Some("Daemon offline"));
     status_pill.add_css_class("status-pill");
     status_pill.add_css_class("status-off");
@@ -263,7 +289,7 @@ fn build_ui(app: &adw::Application) {
         glib::ControlFlow::Continue
     });
 
-    if !std::env::args().any(|a| a == "--minimized") {
+    if !minimized {
         win.present();
     }
 }
