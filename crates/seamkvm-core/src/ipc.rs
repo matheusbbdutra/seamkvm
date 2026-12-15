@@ -51,13 +51,25 @@ pub struct DaemonStatus {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcRequest {
     Status,
-    Connect { address: String },
+    Connect {
+        address: String,
+    },
     Disconnect,
-    SetLocked { locked: bool },
-    SetClipboard { enabled: bool },
-    SetRole { role: Role },
-    SetPosition { position: Edge },
-    SetEdge { edge: EdgeConfig },
+    SetLocked {
+        locked: bool,
+    },
+    SetClipboard {
+        enabled: bool,
+    },
+    SetRole {
+        role: Role,
+    },
+    SetPosition {
+        position: Edge,
+    },
+    SetEdge {
+        edge: EdgeConfig,
+    },
     SetNetwork {
         port: u16,
         tls_enabled: bool,
@@ -66,8 +78,12 @@ pub enum IpcRequest {
     },
     ClearTrusted,
     SwitchScreen,
-    ApprovePairing { pin_or_prefix: String },
-    RejectPairing { pin_or_prefix: String },
+    ApprovePairing {
+        pin_or_prefix: String,
+    },
+    RejectPairing {
+        pin_or_prefix: String,
+    },
     Shutdown,
 }
 
@@ -79,7 +95,14 @@ pub enum IpcResponse {
     Error { message: String },
 }
 
-pub fn socket_path() -> PathBuf {
-    let base = dirs::runtime_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
-    base.join("seamkvm").join("daemon.sock")
+pub fn socket_path() -> std::io::Result<PathBuf> {
+    // Sem XDG_RUNTIME_DIR o socket cairia em /tmp, onde outro usuário pode
+    // pré-criar o diretório e controlar o endpoint do daemon.
+    let base = dirs::runtime_dir().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "XDG_RUNTIME_DIR não definido: inicie o seamkvmd em uma sessão de usuário (systemd --user)",
+        )
+    })?;
+    Ok(base.join("seamkvm").join("daemon.sock"))
 }

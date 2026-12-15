@@ -5,7 +5,7 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 pub fn send_ipc(req: &IpcRequest) -> Result<IpcResponse> {
-    let sock = socket_path();
+    let sock = socket_path()?;
     let mut stream = UnixStream::connect(&sock)
         .with_context(|| format!("daemon offline ({})", sock.display()))?;
     stream.set_read_timeout(Some(Duration::from_millis(800)))?;

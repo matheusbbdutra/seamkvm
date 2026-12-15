@@ -6,7 +6,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 #[derive(Parser)]
-#[command(name = "seamkvm", about = "CLI para controlar o seamkvmd")]
+#[command(name = "seamkvm", version, about = "CLI para controlar o seamkvmd")]
 struct Cli {
     #[command(subcommand)]
     cmd: Commands,
@@ -112,17 +112,23 @@ enum Commands {
 }
 
 async fn send_req(req: &IpcRequest) -> Result<IpcResponse> {
-    let sock = socket_path();
-    let stream = UnixStream::connect(&sock)
-        .await
-        .with_context(|| format!("não foi possível conectar em {} (seamkvmd está rodando?)", sock.display()))?;
+    let sock = socket_path()?;
+    let stream = UnixStream::connect(&sock).await.with_context(|| {
+        format!(
+            "não foi possível conectar em {} (seamkvmd está rodando?)",
+            sock.display()
+        )
+    })?;
     let (reader, mut writer) = stream.into_split();
     let payload = serde_json::to_string(req)?;
     writer.write_all(payload.as_bytes()).await?;
     writer.write_all(b"\n").await?;
 
     let mut lines = BufReader::new(reader).lines();
-    let line = lines.next_line().await?.context("daemon fechou conexão sem resposta")?;
+    let line = lines
+        .next_line()
+        .await?
+        .context("daemon fechou conexão sem resposta")?;
     Ok(serde_json::from_str(&line)?)
 }
 
@@ -131,18 +137,34 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let req = match &cli.cmd {
         Commands::Status { .. } | Commands::Pairings => IpcRequest::Status,
-        Commands::Connect { address } => IpcRequest::Connect { address: address.clone() },
+        Commands::Connect { address } => IpcRequest::Connect {
+            address: address.clone(),
+        },
         Commands::Disconnect => IpcRequest::Disconnect,
         Commands::Lock => IpcRequest::SetLocked { locked: true },
         Commands::Unlock => IpcRequest::SetLocked { locked: false },
         Commands::Clipboard { state } => IpcRequest::SetClipboard {
             enabled: matches!(state, ToggleArg::On),
         },
-        Commands::Role { role } => IpcRequest::SetRole { role: role.clone().into() },
-        Commands::Position { edge } => IpcRequest::SetPosition { position: edge.clone().into() },
-        Commands::Approve { pin_or_prefix } => IpcRequest::ApprovePairing { pin_or_prefix: pin_or_prefix.clone() },
-        Commands::Reject { pin_or_prefix } => IpcRequest::RejectPairing { pin_or_prefix: pin_or_prefix.clone() },
-        Commands::Edge { delay, cooldown, margin, deadzone, velocity } => {
+        Commands::Role { role } => IpcRequest::SetRole {
+            role: role.clone().into(),
+        },
+        Commands::Position { edge } => IpcRequest::SetPosition {
+            position: edge.clone().into(),
+        },
+        Commands::Approve { pin_or_prefix } => IpcRequest::ApprovePairing {
+            pin_or_prefix: pin_or_prefix.clone(),
+        },
+        Commands::Reject { pin_or_prefix } => IpcRequest::RejectPairing {
+            pin_or_prefix: pin_or_prefix.clone(),
+        },
+        Commands::Edge {
+            delay,
+            cooldown,
+            margin,
+            deadzone,
+            velocity,
+        } => {
             let cur = match send_req(&IpcRequest::Status).await? {
                 IpcResponse::Status(s) => s.edge,
                 _ => EdgeConfig::default(),
@@ -171,9 +193,15 @@ async fn main() -> Result<()> {
             };
             IpcRequest::SetNetwork {
                 port: port.unwrap_or(cur.port),
-                tls_enabled: tls.as_ref().map_or(cur.tls_enabled, |v| matches!(v, ToggleArg::On)),
-                discovery_enabled: discovery.as_ref().map_or(cur.discovery_enabled, |v| matches!(v, ToggleArg::On)),
-                auto_reconnect: auto_reconnect.as_ref().map_or(cur.auto_reconnect, |v| matches!(v, ToggleArg::On)),
+                tls_enabled: tls
+                    .as_ref()
+                    .map_or(cur.tls_enabled, |v| matches!(v, ToggleArg::On)),
+                discovery_enabled: discovery
+                    .as_ref()
+                    .map_or(cur.discovery_enabled, |v| matches!(v, ToggleArg::On)),
+                auto_reconnect: auto_reconnect
+                    .as_ref()
+                    .map_or(cur.auto_reconnect, |v| matches!(v, ToggleArg::On)),
             }
         }
         Commands::Shutdown => IpcRequest::Shutdown,
@@ -183,7 +211,10 @@ async fn main() -> Result<()> {
     match (&cli.cmd, resp) {
         (Commands::Status { waybar: true, .. }, IpcResponse::Status(s)) => {
             let (text, class) = if s.forwarding {
-                (format!("KVM: {}", s.peer_name.as_deref().unwrap_or("Peer")), "forwarding")
+                (
+                    format!("KVM: {}", s.peer_name.as_deref().unwrap_or("Peer")),
+                    "forwarding",
+                )
             } else if s.connected {
                 ("KVM: On".to_string(), "connected")
             } else {
@@ -205,20 +236,35 @@ async fn main() -> Result<()> {
         (Commands::Status { json: true, .. }, IpcResponse::Status(s)) => {
             println!("{}", serde_json::to_string_pretty(&s)?);
         }
-        (Commands::Status { json: false, waybar: false }, IpcResponse::Status(s)) => {
+        (
+            Commands::Status {
+                json: false,
+                waybar: false,
+            },
+            IpcResponse::Status(s),
+        ) => {
             let ip = s.local_ip.as_deref().unwrap_or("?");
-            println!("seamkvmd: {} ({:?}, {}:{})", s.device_name, s.role, ip, s.port);
+            println!(
+                "seamkvmd: {} ({:?}, {}:{})",
+                s.device_name, s.role, ip, s.port
+            );
             println!(
                 "Conectado: {} | Forwarding: {} | Lock: {} | Clipboard: {}",
                 s.connected, s.forwarding, s.locked, s.clipboard_enabled
             );
             if let Some(addr) = s.peer_address {
-                println!("Peer: {} ({:?}) | RTT: {:?} ms", addr, s.peer_position, s.rtt_ms);
+                println!(
+                    "Peer: {} ({:?}) | RTT: {:?} ms",
+                    addr, s.peer_position, s.rtt_ms
+                );
             }
             if !s.discovered_peers.is_empty() {
                 println!("Descobertos na rede (mDNS):");
                 for p in &s.discovered_peers {
-                    println!("  • {} ({}:{}) [{}x{}]", p.name, p.address, p.port, p.screen_width, p.screen_height);
+                    println!(
+                        "  • {} ({}:{}) [{}x{}]",
+                        p.name, p.address, p.port, p.screen_width, p.screen_height
+                    );
                 }
             }
             println!(
@@ -235,7 +281,12 @@ async fn main() -> Result<()> {
                 println!("Nenhum pareamento pendente.");
             } else {
                 for p in s.pending_pairings {
-                    println!("PIN: {} | Addr: {} | FP: {}", p.pin, p.address, &p.fingerprint[..12]);
+                    println!(
+                        "PIN: {} | Addr: {} | FP: {}",
+                        p.pin,
+                        p.address,
+                        &p.fingerprint[..12]
+                    );
                 }
             }
         }

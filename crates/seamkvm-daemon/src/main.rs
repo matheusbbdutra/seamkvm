@@ -78,7 +78,9 @@ async fn main() -> Result<()> {
         peer_screen: std::sync::Mutex::new(None),
         peer_has_cursor_sync: std::sync::Mutex::new(false),
         rtt_ms: std::sync::Mutex::new(None),
+        session_id: std::sync::atomic::AtomicU64::new(0),
         outbound_tx: std::sync::Mutex::new(None),
+        control_tx: std::sync::Mutex::new(None),
         display: std::sync::Mutex::new(display),
         screen_bounds: std::sync::Mutex::new(bounds),
         edge_detector: std::sync::Mutex::new(detector),
@@ -112,7 +114,9 @@ async fn main() -> Result<()> {
     let srv_certs = certs.clone();
     let srv_key = key.clone_key();
     tokio::spawn(async move {
-        if let Err(e) = net::run_server(tcp_listener, srv_state, acceptor, port, srv_certs, srv_key).await {
+        if let Err(e) =
+            net::run_server(tcp_listener, srv_state, acceptor, port, srv_certs, srv_key).await
+        {
             tracing::error!("TLS server error: {e}");
         }
     });
@@ -122,7 +126,9 @@ async fn main() -> Result<()> {
     let ipc_certs = certs.clone();
     let ipc_key = key.clone_key();
     tokio::spawn(async move {
-        if let Err(e) = ipc_server::run_ipc_server(ipc_listener, ipc_state, ipc_certs, ipc_key).await {
+        if let Err(e) =
+            ipc_server::run_ipc_server(ipc_listener, ipc_state, ipc_certs, ipc_key).await
+        {
             tracing::error!("IPC server error: {e}");
         }
     });
@@ -292,7 +298,10 @@ async fn run_capture_loop(state: Arc<SharedState>) {
                                                 {
                                                     let mut det =
                                                         state.edge_detector.lock().unwrap();
-                                                    det.update_with_actual(rx, ry, dx, dy)
+                                                    // `update` já consumiu o switch_delay
+                                                    // deste evento; reaplicá-lo mataria o
+                                                    // cruzamento quando delay > 0.
+                                                    det.update_with_actual(rx, ry, dx, dy, true)
                                                         .map(|e| (e, det.current_ratio(e)))
                                                 } else {
                                                     None

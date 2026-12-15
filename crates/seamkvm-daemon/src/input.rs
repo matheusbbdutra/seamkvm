@@ -47,10 +47,18 @@ impl VirtualInput {
             NetInputEvent::RelMove { dx, dy } => {
                 let mut evs = Vec::with_capacity(2);
                 if dx != 0 {
-                    evs.push(InputEvent::new(EventType::RELATIVE, RelativeAxisType::REL_X.0, dx));
+                    evs.push(InputEvent::new(
+                        EventType::RELATIVE,
+                        RelativeAxisType::REL_X.0,
+                        dx,
+                    ));
                 }
                 if dy != 0 {
-                    evs.push(InputEvent::new(EventType::RELATIVE, RelativeAxisType::REL_Y.0, dy));
+                    evs.push(InputEvent::new(
+                        EventType::RELATIVE,
+                        RelativeAxisType::REL_Y.0,
+                        dy,
+                    ));
                 }
                 if !evs.is_empty() {
                     self.device.emit(&evs)?;
@@ -62,7 +70,8 @@ impl VirtualInput {
                 } else {
                     RelativeAxisType::REL_WHEEL.0
                 };
-                self.device.emit(&[InputEvent::new(EventType::RELATIVE, axis, delta)])?;
+                self.device
+                    .emit(&[InputEvent::new(EventType::RELATIVE, axis, delta)])?;
             }
             NetInputEvent::Button { code, pressed } => {
                 let val = if pressed { 1 } else { 0 };
@@ -71,7 +80,8 @@ impl VirtualInput {
                 } else {
                     self.pressed_keys.remove(&code);
                 }
-                self.device.emit(&[InputEvent::new(EventType::KEY, code, val)])?;
+                self.device
+                    .emit(&[InputEvent::new(EventType::KEY, code, val)])?;
             }
             NetInputEvent::Key { code, value } => {
                 if value == 0 {
@@ -79,7 +89,8 @@ impl VirtualInput {
                 } else {
                     self.pressed_keys.insert(code);
                 }
-                self.device.emit(&[InputEvent::new(EventType::KEY, code, value)])?;
+                self.device
+                    .emit(&[InputEvent::new(EventType::KEY, code, value)])?;
             }
             NetInputEvent::ReleaseAll => {
                 self.release_all()?;
@@ -113,11 +124,15 @@ pub fn open_physical_devices() -> Vec<(PathBuf, Device)> {
         let has_rel = dev
             .supported_relative_axes()
             .map_or(false, |r| r.contains(RelativeAxisType::REL_X));
-        let has_keys = dev
-            .supported_keys()
-            .map_or(false, |k| k.contains(Key::KEY_A) || k.contains(Key::BTN_LEFT));
+        let has_keys = dev.supported_keys().map_or(false, |k| {
+            k.contains(Key::KEY_A) || k.contains(Key::BTN_LEFT)
+        });
         if has_rel || has_keys {
-            debug!("discovered physical input device: {} ({})", name, path.display());
+            debug!(
+                "discovered physical input device: {} ({})",
+                name,
+                path.display()
+            );
             out.push((path, dev));
         }
     }
@@ -145,8 +160,8 @@ impl ModifierTracker {
         let pressed = value == 1;
         let held = value != 0;
         match code {
-            29 | 97 => self.ctrl = held,   // KEY_LEFTCTRL | KEY_RIGHTCTRL
-            56 | 100 => self.alt = held,   // KEY_LEFTALT | KEY_RIGHTALT
+            29 | 97 => self.ctrl = held, // KEY_LEFTCTRL | KEY_RIGHTCTRL
+            56 | 100 => self.alt = held, // KEY_LEFTALT | KEY_RIGHTALT
             1 if pressed && self.ctrl && self.alt => return Some(HotkeyAction::EmergencyEscape),
             15 if pressed && self.ctrl && self.alt => return Some(HotkeyAction::SwitchScreen),
             70 if pressed => return Some(HotkeyAction::ToggleLock), // KEY_SCROLLLOCK

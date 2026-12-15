@@ -28,12 +28,14 @@ pub struct SharedState {
     pub peer_has_cursor_sync: Mutex<bool>,
     pub rtt_ms: Mutex<Option<u64>>,
     pub outbound_tx: Mutex<Option<mpsc::Sender<WireMessage>>>,
+    pub control_tx: Mutex<Option<mpsc::UnboundedSender<WireMessage>>>,
     pub display: Mutex<DisplayBackend>,
     pub screen_bounds: Mutex<ScreenBounds>,
     pub edge_detector: Mutex<EdgeDetector>,
     pub remote_edge: Mutex<EdgeDetector>,
     pub discovered_peers: Mutex<Vec<DiscoveredPeer>>,
     pub clipboard_tracker: Mutex<ClipboardTracker>,
+    pub session_id: std::sync::atomic::AtomicU64,
     pub grab_notify: Notify,
     pub shutdown: Notify,
 }
@@ -45,9 +47,41 @@ impl SharedState {
     }
 
     pub fn send_msg(&self, msg: WireMessage) {
-        if let Some(tx) = self.outbound_tx.lock().unwrap().as_ref() {
-            let _ = tx.try_send(msg);
+        // Movimento relativo pode ser perdido sob carga (é contínuo); o resto
+        // (Enter/Leave/ReleaseAll/teclas/botões) precisa de entrega garantida.
+        let is_rel_move = matches!(msg, WireMessage::Input(NetInputEvent::RelMove { .. }));
+        if is_rel_move {
+            if let Some(tx) = self.outbound_tx.lock().unwrap().as_ref() {
+                let _ = tx.try_send(msg);
+            }
+        } else if let Some(tx) = self.control_tx.lock().unwrap().as_ref() {
+            let _ = tx.send(msg);
         }
+    }
+
+    /// Compare-and-clear dos canais da sessão. Devolve `true` quando esta
+    /// sessão ainda era a dona, ou seja, quando ela pode zerar o estado global.
+    pub fn release_session_slots(
+        &self,
+        tx: &mpsc::Sender<WireMessage>,
+        control_tx: &mpsc::UnboundedSender<WireMessage>,
+    ) -> bool {
+        let mut owned = false;
+        {
+            let mut slot = self.outbound_tx.lock().unwrap();
+            if slot.as_ref().is_some_and(|s| s.same_channel(tx)) {
+                *slot = None;
+                owned = true;
+            }
+        }
+        {
+            let mut slot = self.control_tx.lock().unwrap();
+            if slot.as_ref().is_some_and(|s| s.same_channel(control_tx)) {
+                *slot = None;
+                owned = true;
+            }
+        }
+        owned
     }
 
     pub fn enter_remote(&self, edge: Edge, ratio: f32) {
@@ -244,6 +278,7 @@ pub async fn run_auto_reconnect_loop(
 }
 
 const READ_TIMEOUT: Duration = Duration::from_secs(6);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn handle_session<S>(state: Arc<SharedState>, stream: S) -> Result<()>
 where
@@ -261,9 +296,17 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut reader, mut writer) = tokio::io::split(stream);
+    // Cada conexão gera um id novo. A sessão mais nova é a única ativa; as
+    // antigas se encerram sozinhas em vez de virar zumbi com device uinput.
+    let my_session = state
+        .session_id
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
     let (tx, mut rx) = mpsc::channel::<WireMessage>(256);
+    let (control_tx, mut control_rx) = mpsc::unbounded_channel::<WireMessage>();
 
     *state.outbound_tx.lock().unwrap() = Some(tx.clone());
+    *state.control_tx.lock().unwrap() = Some(control_tx.clone());
 
     let bounds = state.refresh_screen_bounds();
     let (dev_id, dev_name, has_cursor_sync) = {
@@ -272,22 +315,39 @@ where
         (cfg.device_id.clone(), cfg.device_name.clone(), sync)
     };
 
-    let _ = tx
-        .send(WireMessage::Hello {
-            device_id: dev_id,
-            device_name: dev_name,
-            screen_width: bounds.width,
-            screen_height: bounds.height,
-            has_cursor_sync,
-        })
-        .await;
+    // Hello sai pelo canal de controle: entrega garantida e ordem antes do input.
+    let _ = control_tx.send(WireMessage::Hello {
+        device_id: dev_id,
+        device_name: dev_name,
+        screen_width: bounds.width,
+        screen_height: bounds.height,
+        has_cursor_sync,
+    });
 
     let (write_err_tx, mut write_err_rx) = tokio::sync::oneshot::channel::<()>();
     let writer_task = tokio::spawn(async move {
         let mut err_tx = Some(write_err_tx);
-        while let Some(msg) = rx.recv().await {
-            if let Err(e) = write_frame(&mut writer, &msg).await {
-                warn!("write_frame error: {e}");
+        loop {
+            // `biased` dá prioridade ao controle: Enter precede o input seguinte.
+            let msg = tokio::select! {
+                biased;
+                Some(msg) = control_rx.recv() => msg,
+                Some(msg) = rx.recv() => msg,
+                else => break,
+            };
+            let write = tokio::time::timeout(WRITE_TIMEOUT, write_frame(&mut writer, &msg)).await;
+            let failed = match write {
+                Ok(Ok(())) => false,
+                Ok(Err(e)) => {
+                    warn!("write_frame error: {e}");
+                    true
+                }
+                Err(_) => {
+                    warn!("timeout de escrita no peer ({}s)", WRITE_TIMEOUT.as_secs());
+                    true
+                }
+            };
+            if failed {
                 if let Some(tx) = err_tx.take() {
                     let _ = tx.send(());
                 }
@@ -296,12 +356,17 @@ where
         }
     });
 
-    let ping_tx = tx.clone();
+    let ping_state = state.clone();
+    let ping_tx = control_tx.clone();
     let ping_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
+        let mut was_connected = false;
         loop {
             interval.tick().await;
-            if ping_tx.send(WireMessage::Ping(now_ms())).await.is_err() {
+            if heartbeat_should_stop(*ping_state.connected.lock().unwrap(), &mut was_connected) {
+                break;
+            }
+            if ping_tx.send(WireMessage::Ping(now_ms())).is_err() {
                 break;
             }
         }
@@ -339,6 +404,10 @@ where
                 }
             }
         };
+        if state.session_id.load(std::sync::atomic::Ordering::SeqCst) != my_session {
+            info!("sessão encerrada: outra sessão assumiu o peer");
+            break None;
+        }
         match msg {
             WireMessage::Hello {
                 device_name,
@@ -394,9 +463,13 @@ where
                 }
             }
             WireMessage::Input(ev) => {
-                if let Some(v) = vinput.as_mut() {
-                    if let Err(e) = v.inject(&ev) {
-                        warn!("uinput inject error: {e}");
+                // Só injeta quando esta máquina é a receptora ativa: eventos em
+                // voo depois de Leave não podem vazar para o desktop local.
+                if receiving_edge.is_some() {
+                    if let Some(v) = vinput.as_mut() {
+                        if let Err(e) = v.inject(&ev) {
+                            warn!("uinput inject error: {e}");
+                        }
                     }
                 }
                 if let (Some(ret_edge), NetInputEvent::RelMove { dx, dy }) = (receiving_edge, ev) {
@@ -408,22 +481,18 @@ where
                     };
                     if towards_edge || last_cursor_poll.elapsed() >= Duration::from_millis(40) {
                         let cur_bounds = *state.screen_bounds.lock().unwrap();
-                        let real_pos = state
-                            .display
-                            .lock()
-                            .unwrap()
-                            .normalized_cursor(cur_bounds);
+                        let real_pos = state.display.lock().unwrap().normalized_cursor(cur_bounds);
                         if let Some((rx, ry)) = real_pos {
                             last_cursor_poll = Instant::now();
                             if let Some(hit_edge) =
-                                return_detector.update_with_actual(rx, ry, dx, dy)
+                                return_detector.update_with_actual(rx, ry, dx, dy, false)
                             {
                                 let ratio = return_detector.current_ratio(hit_edge);
                                 receiving_edge = None;
                                 if let Some(v) = vinput.as_mut() {
                                     let _ = v.release_all();
                                 }
-                                let _ = tx.try_send(WireMessage::Return {
+                                state.send_msg(WireMessage::Return {
                                     edge: hit_edge,
                                     ratio,
                                 });
@@ -433,7 +502,7 @@ where
                 }
             }
             WireMessage::Ping(ts) => {
-                let _ = tx.try_send(WireMessage::Pong(ts));
+                state.send_msg(WireMessage::Pong(ts));
             }
             WireMessage::Pong(ts) => {
                 let rtt = now_ms().saturating_sub(ts);
@@ -445,13 +514,16 @@ where
     if let Some(v) = vinput.as_mut() {
         let _ = v.release_all();
     }
-    *state.connected.lock().unwrap() = false;
-    state.set_forwarding(false);
-    *state.outbound_tx.lock().unwrap() = None;
-    *state.peer_name.lock().unwrap() = None;
-    *state.peer_screen.lock().unwrap() = None;
-    *state.peer_has_cursor_sync.lock().unwrap() = false;
-    *state.rtt_ms.lock().unwrap() = None;
+    // Só zera o estado se esta sessão ainda é a dona dos canais: uma sessão
+    // antiga expirando não pode derrubar a sessão que está viva.
+    if state.release_session_slots(&tx, &control_tx) {
+        *state.connected.lock().unwrap() = false;
+        state.set_forwarding(false);
+        *state.peer_name.lock().unwrap() = None;
+        *state.peer_screen.lock().unwrap() = None;
+        *state.peer_has_cursor_sync.lock().unwrap() = false;
+        *state.rtt_ms.lock().unwrap() = None;
+    }
     ping_task.abort();
     writer_task.abort();
 
@@ -459,6 +531,17 @@ where
         Err(e)
     } else {
         Ok(())
+    }
+}
+
+/// O `Disconnect` apenas marca `connected=false`; sem esta parada o heartbeat
+/// mantém os dois lados vivos e o `READ_TIMEOUT` do peer nunca vence.
+fn heartbeat_should_stop(connected: bool, was_connected: &mut bool) -> bool {
+    if connected {
+        *was_connected = true;
+        false
+    } else {
+        *was_connected
     }
 }
 
@@ -486,7 +569,9 @@ mod tests {
             peer_screen: Mutex::new(Some((1920, 1080))),
             peer_has_cursor_sync: Mutex::new(true),
             rtt_ms: Mutex::new(Some(5)),
+            session_id: std::sync::atomic::AtomicU64::new(0),
             outbound_tx: Mutex::new(None),
+            control_tx: Mutex::new(None),
             display: Mutex::new(DisplayBackend::None),
             screen_bounds: Mutex::new(ScreenBounds::from_size(1920, 1080)),
             edge_detector: Mutex::new(detector),
@@ -537,12 +622,9 @@ mod tests {
         let notified = state.grab_notify.notified();
         tokio::pin!(notified);
 
-        let res = handle_session_with_timeout(
-            state.clone(),
-            ResetOnReadStream,
-            Duration::from_secs(2),
-        )
-        .await;
+        let res =
+            handle_session_with_timeout(state.clone(), ResetOnReadStream, Duration::from_secs(2))
+                .await;
 
         assert!(res.is_err());
         assert!(!*state.connected.lock().unwrap());
@@ -562,12 +644,8 @@ mod tests {
         let state = make_test_state();
         let (local, _remote) = tokio::io::duplex(1024);
 
-        let res = handle_session_with_timeout(
-            state.clone(),
-            local,
-            Duration::from_millis(80),
-        )
-        .await;
+        let res =
+            handle_session_with_timeout(state.clone(), local, Duration::from_millis(80)).await;
 
         let err = res.expect_err("expected heartbeat timeout");
         assert!(err.to_string().contains("timeout"), "unexpected err: {err}");
@@ -577,5 +655,116 @@ mod tests {
         assert!(state.peer_name.lock().unwrap().is_none());
         assert!(state.peer_screen.lock().unwrap().is_none());
         assert!(state.rtt_ms.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn release_session_slots_ignores_foreign_session() {
+        let state = make_test_state();
+        let (live_tx, _live_rx) = mpsc::channel(8);
+        let (live_control, _live_control_rx) = mpsc::unbounded_channel();
+        *state.outbound_tx.lock().unwrap() = Some(live_tx.clone());
+        *state.control_tx.lock().unwrap() = Some(live_control.clone());
+
+        let (stale_tx, _stale_rx) = mpsc::channel(8);
+        let (stale_control, _stale_control_rx) = mpsc::unbounded_channel();
+        assert!(
+            !state.release_session_slots(&stale_tx, &stale_control),
+            "sessão antiga não pode se declarar dona"
+        );
+        assert!(state.outbound_tx.lock().unwrap().is_some());
+        assert!(state.control_tx.lock().unwrap().is_some());
+
+        assert!(state.release_session_slots(&live_tx, &live_control));
+        assert!(state.outbound_tx.lock().unwrap().is_none());
+        assert!(state.control_tx.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_session_ends_when_newer_takes_over() {
+        let state = make_test_state();
+        let (local, mut remote) = tokio::io::duplex(4096);
+        let handle = tokio::spawn(handle_session_with_timeout(
+            state.clone(),
+            local,
+            Duration::from_secs(30),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.outbound_tx.lock().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a sessão deveria instalar os canais");
+
+        // Uma sessão mais nova assume o peer: id novo e canais novos.
+        state
+            .session_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (new_tx, _new_rx) = mpsc::channel(8);
+        let (new_control, _new_control_rx) = mpsc::unbounded_channel();
+        *state.outbound_tx.lock().unwrap() = Some(new_tx);
+        *state.control_tx.lock().unwrap() = Some(new_control);
+
+        // Um frame faz o loop da sessão antiga acordar e perceber a troca.
+        write_frame(&mut remote, &WireMessage::Ping(1))
+            .await
+            .unwrap();
+
+        let res = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("sessão antiga deve terminar sozinha")
+            .unwrap();
+        assert!(res.is_ok(), "sessão substituída encerra limpa: {res:?}");
+        assert!(
+            state.outbound_tx.lock().unwrap().is_some(),
+            "sessão antiga não pode zerar os canais da nova"
+        );
+        assert!(state.control_tx.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn heartbeat_stops_after_disconnect() {
+        let mut was_connected = false;
+        assert!(
+            !heartbeat_should_stop(false, &mut was_connected),
+            "handshake em andamento não encerra o heartbeat"
+        );
+        assert!(!heartbeat_should_stop(true, &mut was_connected));
+        assert!(
+            heartbeat_should_stop(false, &mut was_connected),
+            "Disconnect precisa encerrar o heartbeat"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_message_survives_saturated_input_channel() {
+        let state = make_test_state();
+        let (input_tx, mut input_rx) = mpsc::channel::<WireMessage>(256);
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel::<WireMessage>();
+        *state.outbound_tx.lock().unwrap() = Some(input_tx);
+        *state.control_tx.lock().unwrap() = Some(control_tx);
+
+        for _ in 0..256 {
+            state.send_msg(WireMessage::Input(NetInputEvent::RelMove { dx: 1, dy: 0 }));
+        }
+        assert_eq!(input_rx.len(), 256, "canal de input deve estar saturado");
+
+        // Com o canal de input cheio o próximo RelMove é descartável, mas as
+        // mensagens de controle não podem se perder.
+        state.send_msg(WireMessage::Input(NetInputEvent::RelMove { dx: 1, dy: 0 }));
+        state.send_msg(WireMessage::Leave);
+
+        assert!(matches!(control_rx.try_recv(), Ok(WireMessage::Leave)));
+        assert!(control_rx.try_recv().is_err());
+
+        let mut received = 0;
+        while input_rx.try_recv().is_ok() {
+            received += 1;
+        }
+        assert_eq!(
+            received, 256,
+            "o RelMove excedente deve ter sido descartado"
+        );
     }
 }

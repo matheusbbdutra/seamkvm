@@ -6,7 +6,7 @@ Software KVM minimalista em Rust para Linux (Wayland / X11) via `evdev` + `/dev/
 
 - `seamkvm-core`: configuração (`~/.config/seamkvm/config.toml`), protocolo binário (`bincode`), detector de borda com margem/cooldown configuráveis e esquema IPC.
 - `seamkvm-daemon` (`seamkvmd`): captura `evdev` (`EVIOCGRAB`), injeção `/dev/uinput` com `ReleaseAll` automático, TLS 1.3 com pareamento por PIN, detecção de resolução no Hyprland e servidor IPC Unix socket.
-- `seamkvm-cli` (`seamkvm`): CLI para `status`, `connect`, `pairings`, `approve`, `edge`, `position`, `lock`/`unlock`.
+- `seamkvm-cli` (`seamkvm`): CLI para `status` (`--json`, `--waybar`), `connect`, `disconnect`, `pairings`, `approve`, `reject`, `edge`, `position`, `switch`, `lock`/`unlock`, `clipboard`, `role`, `network`, `clear-trusted`, `shutdown`.
 - `seamkvm-ui` (`seamkvm-ui`): janela única compacta em GTK4 (`v4_14`) + libadwaita (`v1_5`).
 
 ## Dependências de build
@@ -29,6 +29,7 @@ cargo build --release --workspace
 ```
 
 Binários gerados em `target/release/`: `seamkvmd`, `seamkvm`, `seamkvm-ui`.
+A UI aceita `--minimized` (usado pelo autostart) e `seamkvm --version` imprime a versão.
 Porta padrão: `24810/tcp` (mDNS em `5353/udp`).
 Atalho de emergência local durante grab: `Ctrl+Alt+Escape`.
 
@@ -37,11 +38,11 @@ Atalho de emergência local durante grab: `Ctrl+Alt+Escape`.
 ### Arch Linux / CachyOS (`.pkg.tar.zst`)
 ```bash
 ./packaging/arch/build-arch.sh
-sudo pacman -U dist/seamkvm-0.3.0-1-x86_64.pkg.tar.zst
+sudo pacman -U dist/seamkvm-0.5.0-1-x86_64.pkg.tar.zst
 ```
 
 ### Ubuntu 24.04 / Debian (`.deb`)
 ```bash
 ./packaging/deb/build-deb.sh
-sudo apt install ./dist/seamkvm_0.3.0_amd64.deb
+sudo apt install ./dist/seamkvm_0.5.0_amd64.deb
 ```

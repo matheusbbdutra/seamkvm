@@ -4,12 +4,31 @@ on:
   push:
     tags:
       - "v*"
+    branches:
+      - main
+  pull_request:
 
 permissions:
   contents: write
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config \
+            libgtk-4-dev libadwaita-1-dev
+      - name: cargo check
+        run: cargo check --workspace --all-targets
+      - name: cargo test
+        run: cargo test --workspace
+
   build-deb:
+    needs: [test]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -17,7 +36,8 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libgtk-4-dev libadwaita-1-dev
+          sudo apt-get install -y build-essential pkg-config \
+            libgtk-4-dev libadwaita-1-dev
       - name: Build .deb
         run: ./packaging/deb/build-deb.sh
       - uses: actions/upload-artifact@v4
@@ -26,6 +46,7 @@ jobs:
           path: dist/*.deb
 
   build-arch:
+    needs: [test]
     runs-on: ubuntu-latest
     container:
       image: archlinux:latest
@@ -48,6 +69,7 @@ jobs:
 
   release:
     needs: [build-deb, build-arch]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

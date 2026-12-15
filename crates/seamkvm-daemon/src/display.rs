@@ -195,7 +195,11 @@ pub fn parse_hyprland_monitors(raw: &[u8]) -> Option<ScreenBounds> {
     let mut found = false;
 
     for mon in arr {
-        if mon.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+        if mon
+            .get("disabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
             continue;
         }
         let raw_w = mon.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -370,8 +374,14 @@ mod tests {
 
     #[test]
     fn parse_hyprland_cursorpos_parses_positive_and_negative() {
-        assert_eq!(parse_hyprland_cursorpos("1234, 567\n"), Some((1234.0, 567.0)));
-        assert_eq!(parse_hyprland_cursorpos(" -50 , 120 "), Some((-50.0, 120.0)));
+        assert_eq!(
+            parse_hyprland_cursorpos("1234, 567\n"),
+            Some((1234.0, 567.0))
+        );
+        assert_eq!(
+            parse_hyprland_cursorpos(" -50 , 120 "),
+            Some((-50.0, 120.0))
+        );
         assert_eq!(parse_hyprland_cursorpos("invalid"), None);
     }
 

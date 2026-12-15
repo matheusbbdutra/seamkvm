@@ -136,10 +136,20 @@ impl EdgeDetector {
         }
 
         let candidate = self.detect_candidate(dx, dy);
-        self.apply_cooldown_and_delay(candidate, true)
+        self.apply_cooldown_and_delay(candidate, true, false)
     }
 
-    pub fn update_with_actual(&mut self, real_x: f64, real_y: f64, dx: i32, dy: i32) -> Option<Edge> {
+    /// `skip_delay` deve ser `true` quando o mesmo evento já passou por `update`
+    /// e o delay de permanência já foi consumido: reaplicá-lo rearmaria o
+    /// `contact_start` e engoliria o cruzamento.
+    pub fn update_with_actual(
+        &mut self,
+        real_x: f64,
+        real_y: f64,
+        dx: i32,
+        dy: i32,
+        skip_delay: bool,
+    ) -> Option<Edge> {
         self.x = real_x.clamp(0.0, self.width - 1.0);
         self.y = real_y.clamp(0.0, self.height - 1.0);
 
@@ -148,13 +158,14 @@ impl EdgeDetector {
         }
 
         let candidate = self.detect_candidate_actual(dx, dy);
-        self.apply_cooldown_and_delay(candidate, false)
+        self.apply_cooldown_and_delay(candidate, false, skip_delay)
     }
 
     fn apply_cooldown_and_delay(
         &mut self,
         candidate: Option<Edge>,
         clamp_on_cooldown: bool,
+        skip_delay: bool,
     ) -> Option<Edge> {
         if let Some((start, dur)) = self.entry_cooldown {
             if start.elapsed() < dur {
@@ -173,7 +184,7 @@ impl EdgeDetector {
             return None;
         };
 
-        if self.cfg.switch_delay_ms == 0 {
+        if self.cfg.switch_delay_ms == 0 || skip_delay {
             self.contact_start = None;
             return Some(edge);
         }
@@ -252,40 +263,24 @@ impl EdgeDetector {
 
         if self.x >= self.width {
             self.x = self.width - 1.0;
-            if allowed(Edge::Right)
-                && self.y >= dz
-                && self.y <= (self.height - dz)
-                && dx >= vel
-            {
+            if allowed(Edge::Right) && self.y >= dz && self.y <= (self.height - dz) && dx >= vel {
                 hit = Some(Edge::Right);
             }
         } else if self.x < 0.0 {
             self.x = 0.0;
-            if allowed(Edge::Left)
-                && self.y >= dz
-                && self.y <= (self.height - dz)
-                && (-dx) >= vel
-            {
+            if allowed(Edge::Left) && self.y >= dz && self.y <= (self.height - dz) && (-dx) >= vel {
                 hit = Some(Edge::Left);
             }
         }
 
         if self.y >= self.height {
             self.y = self.height - 1.0;
-            if allowed(Edge::Bottom)
-                && self.x >= dz
-                && self.x <= (self.width - dz)
-                && dy >= vel
-            {
+            if allowed(Edge::Bottom) && self.x >= dz && self.x <= (self.width - dz) && dy >= vel {
                 hit = Some(Edge::Bottom);
             }
         } else if self.y < 0.0 {
             self.y = 0.0;
-            if allowed(Edge::Top)
-                && self.x >= dz
-                && self.x <= (self.width - dz)
-                && (-dy) >= vel
-            {
+            if allowed(Edge::Top) && self.x >= dz && self.x <= (self.width - dz) && (-dy) >= vel {
                 hit = Some(Edge::Top);
             }
         }
@@ -362,7 +357,7 @@ mod tests {
         };
         let mut det = EdgeDetector::new(1920, 1080, cfg);
         det.set_allowed_edge(Some(Edge::Left));
-        assert_eq!(det.update_with_actual(150.0, 500.0, -500, 0), None);
+        assert_eq!(det.update_with_actual(150.0, 500.0, -500, 0, false), None);
         assert_eq!(det.position(), (150.0, 500.0));
     }
 
@@ -377,8 +372,11 @@ mod tests {
         };
         let mut det = EdgeDetector::new(1920, 1080, cfg);
         det.set_allowed_edge(Some(Edge::Left));
-        assert_eq!(det.update_with_actual(1.0, 500.0, 1, 0), None);
-        assert_eq!(det.update_with_actual(1.0, 500.0, -1, 0), Some(Edge::Left));
+        assert_eq!(det.update_with_actual(1.0, 500.0, 1, 0, false), None);
+        assert_eq!(
+            det.update_with_actual(1.0, 500.0, -1, 0, false),
+            Some(Edge::Left)
+        );
     }
 
     #[test]
@@ -392,13 +390,38 @@ mod tests {
         };
         let mut det = EdgeDetector::new(1920, 1080, cfg);
         det.set_allowed_edge(Some(Edge::Left));
-        assert_eq!(det.update_with_actual(0.0, 10.0, -10, 0), None);
+        assert_eq!(det.update_with_actual(0.0, 10.0, -10, 0, false), None);
 
         det.place_at_entry(Edge::Left, Some(0.5));
-        assert_eq!(det.update_with_actual(0.0, 540.0, -10, 0), None);
+        assert_eq!(det.update_with_actual(0.0, 540.0, -10, 0, false), None);
         std::thread::sleep(Duration::from_millis(60));
         assert_eq!(
-            det.update_with_actual(0.0, 540.0, -10, 0),
+            det.update_with_actual(0.0, 540.0, -10, 0, false),
+            Some(Edge::Left)
+        );
+    }
+
+    #[test]
+    fn switch_delay_is_consumed_once_per_event() {
+        let cfg = EdgeConfig {
+            switch_delay_ms: 1,
+            entry_cooldown_ms: 0,
+            entry_margin_px: 15,
+            corner_deadzone_px: 40,
+            velocity_threshold: 0,
+        };
+        let mut det = EdgeDetector::new(1920, 1080, cfg);
+        det.set_allowed_edge(Some(Edge::Left));
+        det.sync_position(0.0, 540.0);
+
+        assert_eq!(det.update(-5, 0), None);
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(det.update(-5, 0), Some(Edge::Left));
+
+        // `update` já consumiu o delay deste evento: a leitura de posição real
+        // não pode rearmar o timer e devolver None (era o bug do cruzamento).
+        assert_eq!(
+            det.update_with_actual(0.5, 540.0, -5, 0, true),
             Some(Edge::Left)
         );
     }

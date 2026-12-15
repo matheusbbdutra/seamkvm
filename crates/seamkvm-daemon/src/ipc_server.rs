@@ -3,24 +3,41 @@ use anyhow::Result;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use seamkvm_core::config::PeerConfig;
 use seamkvm_core::ipc::{socket_path, DaemonStatus, IpcRequest, IpcResponse};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tracing::{info, warn};
 
 pub fn bind_ipc_listener() -> Result<UnixListener> {
-    let sock = socket_path();
+    let sock = socket_path()?;
+    prepare_ipc_dir(&sock)?;
+    bind_ipc_socket(&sock)
+}
+
+fn prepare_ipc_dir(sock: &Path) -> Result<()> {
     if let Some(parent) = sock.parent() {
         std::fs::create_dir_all(parent)?;
+        // Só o dono pode alcançar o socket do daemon.
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
     }
+    Ok(())
+}
+
+fn bind_ipc_socket(sock: &Path) -> Result<UnixListener> {
     if sock.exists() {
-        if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
-            anyhow::bail!("another seamkvmd instance is already running at {}", sock.display());
+        if std::os::unix::net::UnixStream::connect(sock).is_ok() {
+            anyhow::bail!(
+                "another seamkvmd instance is already running at {}",
+                sock.display()
+            );
         }
-        let _ = std::fs::remove_file(&sock);
+        let _ = std::fs::remove_file(sock);
     }
 
-    let listener = UnixListener::bind(&sock)?;
+    let listener = UnixListener::bind(sock)?;
+    std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600))?;
     info!("IPC listening on {}", sock.display());
     Ok(listener)
 }
@@ -31,7 +48,6 @@ pub async fn run_ipc_server(
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<()> {
-
     loop {
         let (stream, _) = listener.accept().await?;
         let state = state.clone();
@@ -126,8 +142,16 @@ async fn handle_request(
         }
         IpcRequest::Disconnect => {
             *state.outbound_tx.lock().unwrap() = None;
+            // Sem zerar o canal de controle o heartbeat mantém a sessão viva.
+            *state.control_tx.lock().unwrap() = None;
             *state.connected.lock().unwrap() = false;
             state.set_forwarding(false);
+            // Teardown explícito: a limpeza da sessão não zera mais o estado
+            // depois que os canais foram zerados aqui.
+            *state.peer_name.lock().unwrap() = None;
+            *state.peer_screen.lock().unwrap() = None;
+            *state.peer_has_cursor_sync.lock().unwrap() = false;
+            *state.rtt_ms.lock().unwrap() = None;
             IpcResponse::Ok {
                 message: "disconnected".into(),
             }
@@ -192,7 +216,11 @@ async fn handle_request(
                 cfg.edge = edge.clone();
                 let _ = cfg.save();
             }
-            state.edge_detector.lock().unwrap().update_config(edge.clone());
+            state
+                .edge_detector
+                .lock()
+                .unwrap()
+                .update_config(edge.clone());
             state.remote_edge.lock().unwrap().update_config(edge);
             IpcResponse::Ok {
                 message: "edge settings updated".into(),
@@ -260,5 +288,44 @@ async fn handle_request(
                 message: "shutting down".into(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ipc_socket_and_dir_are_private() {
+        let root = std::env::temp_dir().join(format!("seamkvm-ipc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sock = root.join("seamkvm").join("daemon.sock");
+
+        prepare_ipc_dir(&sock).unwrap();
+        let listener = bind_ipc_socket(&sock).unwrap();
+
+        let dir_mode = std::fs::metadata(sock.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let sock_mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "diretório do IPC deve ser privado");
+        assert_eq!(sock_mode, 0o600, "socket do IPC deve ser privado");
+
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn socket_path_requires_runtime_dir() {
+        // Sem XDG_RUNTIME_DIR o daemon não pode cair no fallback /tmp.
+        let previous = std::env::var_os("XDG_RUNTIME_DIR");
+        std::env::remove_var("XDG_RUNTIME_DIR");
+        let result = socket_path();
+        if let Some(value) = previous {
+            std::env::set_var("XDG_RUNTIME_DIR", value);
+        }
+        assert!(result.is_err());
     }
 }
